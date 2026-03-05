@@ -1,0 +1,155 @@
+-- Master multi-loader (key-injection safe)
+-- Lunor "invalid key" fixed by injecting `script_key="..."` at top of chunk.
+
+------------------------------------------------------------
+-- PICK URL BY BOOTHS CONTENT
+------------------------------------------------------------
+task.wait(3)
+local function booths_has_items()
+    local tw = workspace:FindFirstChild("TradeWorld")
+    if not tw then return false end
+    local booths = tw:FindFirstChild("Booths")
+    if not booths then return false end
+
+    -- "ada isinya" = punya child
+    -- (GetChildren aman, tidak termasuk atribut/property)
+    local kids = booths:GetChildren()
+    return (#kids > 0)
+end
+
+local URL_MARKET = "https://gtwaapi.space/sc/auto_market/loader/MainUI.lua"
+local URL_HATCH  = "https://gtwaapi.space/sc/auto_hatch/loader/MainUI.lua"
+
+local pickedUrl = booths_has_items() and URL_MARKET or URL_HATCH
+--print("[Loader] Booths:", booths_has_items() and "FOUND (market)" or "EMPTY (hatch)", "->", pickedUrl)
+
+------------------------------------------------------------
+-- SCRIPTS (dynamic)
+------------------------------------------------------------
+local SCRIPTS = {
+    { url = pickedUrl, key = nil, name = booths_has_items() and "auto_market" or "auto_hatch" },
+}
+
+local MODE = "sequential"   -- "sequential" / "parallel"
+local NON_BLOCKING = true   -- true: task.spawn eksekusi chunk
+local TIMEOUT_SEC  = 8
+local RETRIES      = 1
+local RETRY_DELAY  = 3
+
+-- HTTP helper
+local function http_get(url)
+    local funcs = {
+        function(u) if syn and syn.request then local r=syn.request{Url=u,Method="GET"}; return r and r.Body end end,
+        function(u) if http and http.request then local r=http.request{Url=u,Method="GET"}; return r and r.Body end end,
+        function(u) if http_request then local r=http_request{Url=u,Method="GET"}; return r and r.Body end end,
+        function(u) if request then local r=request{Url=u,Method="GET"}; return r and r.Body end end,
+        function(u) return game:HttpGet(u) end,
+    }
+    for _,f in ipairs(funcs) do
+        local ok, body = pcall(function() return f(url) end)
+        if ok and type(body)=="string" and #body>0 then return true, body end
+    end
+    return false, "no http method / empty body"
+end
+
+-- Set di berbagai global table (jaga-jaga kalau loader cek tempat berbeda)
+local function set_key(key)
+    local ok = pcall(function()
+        local g = (getgenv and getgenv()) or _G
+        g.script_key, g.KEY, g.ScriptKey = key, key, key
+        _G.script_key, _G.KEY, _G.ScriptKey = key, key, key
+        shared.script_key, shared.KEY, shared.ScriptKey = key, key, key
+    end)
+    if not ok then warn("WARN: gagal set key ke env") end
+end
+
+-- Inject key ke body (paling kuat; menghindari race condition antar thread)
+local function inject_key_into_body(body, key)
+    if not key or key=="" then return body end
+    local header = ('script_key=%q; KEY=%q; ScriptKey=%q; '):format(key, key, key)
+                   .. 'local g=(getgenv and getgenv()) or _G; '
+                   .. ('pcall(function() g.script_key=%q g.KEY=%q g.ScriptKey=%q _G.script_key=%q shared.script_key=%q end); ')
+                      :format(key, key, key, key, key)
+    return header .. "\n" .. body
+end
+
+local function load_and_run(entry)
+    if entry.key then set_key(entry.key) end
+
+    local lastErr
+    for attempt=1,RETRIES do
+        local okHttp, bodyOrErr = http_get(entry.url)
+        if not okHttp then
+            lastErr = "http: "..tostring(bodyOrErr)
+            --warn(("[HTTP %s] attempt %d: %s"):format(entry.name or entry.url, attempt, lastErr))
+        else
+            local body = inject_key_into_body(bodyOrErr, entry.key)
+
+            local okLS, chunk = pcall(function() return loadstring(body) end)
+            if not okLS or type(chunk)~="function" then
+                lastErr = "loadstring: "..tostring(chunk)
+                --warn(("[LS %s] attempt %d: %s"):format(entry.name or entry.url, attempt, lastErr))
+            else
+                if NON_BLOCKING then
+                    task.spawn(function()
+                        local okRun, errRun = pcall(chunk)
+                        if not okRun then
+                            warn(("[RUN %s] err: %s"):format(entry.name or entry.url, tostring(errRun)))
+                        end
+                    end)
+                    task.wait(TIMEOUT_SEC)
+                    --print(("✔ (spawn) %s considered loaded"):format(entry.name or entry.url))
+                    return true, nil
+                else
+                    local okRun, errRun = pcall(chunk)
+                    if okRun then
+                        --print(("✔ %s loaded"):format(entry.name or entry.url))
+                        return true, nil
+                    else
+                        lastErr = "run: "..tostring(errRun)
+                        warn(("[RUN %s] attempt %d: %s"):format(entry.name or entry.url, attempt, lastErr))
+                    end
+                end
+            end
+        end
+        task.wait(RETRY_DELAY * (2^(attempt-1)))
+    end
+    return false, lastErr
+end
+
+-- Runner
+local results = {}
+if MODE == "sequential" then
+    for i,entry in ipairs(SCRIPTS) do
+        print(("→ [%d/%d] %s"):format(i, #SCRIPTS, entry.name or entry.url))
+        local ok, err = load_and_run(entry)
+        results[entry.url] = { ok = ok, err = err }
+    end
+else
+    for _,entry in ipairs(SCRIPTS) do
+        task.spawn(function()
+            print(("→ (wave) %s"):format(entry.name or entry.url))
+            local ok, err = load_and_run(entry)
+            results[entry.url] = { ok = ok, err = err }
+        end)
+    end
+    local t0, maxWait = tick(), (#SCRIPTS)*(TIMEOUT_SEC+1.5)
+    while tick()-t0 < maxWait do
+        local all=true
+        for _,e in ipairs(SCRIPTS) do if not results[e.url] then all=false break end end
+        if all then break end
+        task.wait(0.25)
+    end
+end
+
+--print("=== Summary ===")
+for _,e in ipairs(SCRIPTS) do
+    local r = results[e.url]
+    if r and r.ok then
+        --print(("OK  - %s"):format(e.name or e.url))
+    else
+        --print(("FAIL - %s (%s)"):format(e.name or e.url, r and tostring(r.err) or "no-result"))
+    end
+end
+
+return results
